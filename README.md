@@ -52,6 +52,28 @@ Shared context for OpenClaw, Codex, Claude, OpenCode, Hermes, Qoder, and future 
 
 The goal is to turn agent conversations and working context into a personal knowledge base that is readable by humans, reusable by agents, and owned by the user.
 
+## Multi-Device Memory Sync
+
+Memory Sync is designed for the common case where you use more than one machine.
+
+The recommended model is:
+
+```text
+Laptop / desktop / server
+        |
+        v
+each machine contributes only its own evidence
+        |
+        v
+one publisher machine reviews, integrates, rebuilds indexes, and publishes the vault
+```
+
+Contributor machines write to device-scoped partitions such as `Sources/<agent>/<lane>/<device_id>/` and `Personal/Agent Knowledge/<agent>/<device_id>/`, so two machines do not fight over the same daily note or agent knowledge file.
+
+The publisher machine reads all contributor evidence and regenerates global human-facing outputs such as `Dashboard/`, `Context/`, and `Memories/`.
+
+Machine JSON state under `.memory-sync/` is local by default. It can be rebuilt and should not be treated as the cross-device source of truth unless you explicitly enable machine-state tracking.
+
 ## 产品定位
 
 Memory Sync 不是单纯的脚本，也不是 Obsidian 备份工具。
@@ -154,9 +176,10 @@ Memory Sync writes a vault that is useful for both humans and agents:
 | `Dashboard/User Profile.md` | Evidence-backed dynamic user profile |
 | `Context/agent_brief.md` | Compact cross-agent context for handoff |
 | `Memories/memory_*.md` | Stable memory cards with frontmatter and source trace links |
-| `Sources/<agent>/...` | Source evidence such as daily memory copies, conversation summaries, and handoffs |
-| `Personal/Agent Knowledge/` | Agent rules, long-term notes, and installed skill inventories |
-| `.memory-sync/index/memory_index.json` | Machine source of truth |
+| `Sources/<agent>/<lane>/<device_id>/...` | Device-scoped source evidence such as daily memory copies, conversation summaries, and handoffs |
+| `Personal/Agent Knowledge/<agent>/<device_id>/...` | Device-scoped agent rules, long-term notes, and local configuration hints |
+| `Personal/Agent Knowledge/<agent>/Agent Skills.md` | Human-readable skill routing index for an agent |
+| `.memory-sync/index/memory_index.json` | Local rebuilt machine index, not the default cross-device Git truth |
 
 ## Memory Lifecycle
 
@@ -221,6 +244,8 @@ python scripts/main.py skills sync
 python scripts/main.py git sync
 ```
 
+For multi-device use, set a stable `MEMORY_SYNC_DEVICE_ID` on each machine. Keep `MEMORY_SYNC_CONTRIBUTE_ENABLED=true` everywhere, and set `MEMORY_SYNC_PUBLISH_ENABLED=true` only on the machine that should regenerate global Dashboard, Context, and Memories outputs automatically.
+
 ## Platform Notes
 
 Memory Sync is local-first and uses Python standard library APIs. It is expected to work on Windows, macOS, and Linux when Python, Git, an OpenClaw workspace, and an Obsidian vault path are available.
@@ -238,6 +263,7 @@ Obsidian does not need to be running. The script writes Markdown and JSON files 
 - Added Codex archived session scanning and OpenCode export/SQLite conversation capture.
 - Added stricter review grounding checks and read-only behavior for diagnostic context commands.
 - Added `Dashboard/Memory Directory.md` as a clean human navigation page without placeholder README links.
+- Added multi-device contributor/publisher mode to avoid same-file conflicts across machines.
 
 ## 当前版本
 
