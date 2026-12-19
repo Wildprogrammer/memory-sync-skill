@@ -248,9 +248,20 @@ For multi-device use, set a stable `MEMORY_SYNC_DEVICE_ID` on each machine. Keep
 
 ## Platform Notes
 
-Memory Sync is local-first and uses Python standard library APIs. It is expected to work on Windows, macOS, and Linux when Python, Git, an OpenClaw workspace, and an Obsidian vault path are available.
+Memory Sync uses the Python standard library for plain JSONL files. It is expected to work on Windows, macOS, and Linux when Python, Git, an OpenClaw workspace, and an Obsidian vault path are available.
 
 Obsidian does not need to be running. The script writes Markdown and JSON files directly to the vault.
+
+### Compressed Codex sessions
+
+For `.jsonl.zst` files, install the optional Python package in the environment that runs the scanner.
+
+```bash
+python -m pip install zstandard
+python scripts/main.py conversations scan codex --all
+```
+
+The scanner merges overlapping session files and checks saved transcripts against message digests. It skips unchanged files on later runs. Keep the source files and the local scan receipts private. See [Codex conversation archives](SKILL.md#codex-conversation-archives) for recovery details.
 
 ## Current Release
 

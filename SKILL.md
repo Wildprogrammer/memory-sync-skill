@@ -94,6 +94,14 @@ python scripts/main.py status
 python scripts/main.py autopilot
 ```
 
+## Codex conversation archives
+
+Run `python scripts/main.py conversations scan codex --all` to scan current and archived rollouts. Plain JSONL files use the standard library. For Zstandard-compressed rollouts, install `zstandard` in the same Python environment. Missing compression support or an invalid record stops the scan.
+
+The scanner groups messages by session and local date. It combines overlapping files, keeps the highest occurrence count for each matching event, and records the file and line for each branch. Readable transcripts display up to 6,000 characters per message and 200 tool calls per group.
+
+The local receipt under `.memory-sync/agents/codex/conversations/scan-<device>.json` stores file signatures, group membership, message digests, and output hashes. A full scan skips unchanged files and rereads all contributors to a changed group. Messages appended after a file's snapshot are included on the next scan. If the new input would remove a previously verified message, check the original files and the saved transcript before retrying. Archiving alone does not require memory promotion or publication.
+
 ## Agent Review Mode
 
 Default mode is `MEMORY_SYNC_REVIEW_MODE=agent`. In this mode the script does not call an external LLM API and does not silently use rule-only indexing. The current agent running this skill is the reviewer.

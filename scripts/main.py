@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -2254,6 +2255,118 @@ class MemoryStore:
                 if source.get("file"):
                     refs.update(legacy_rel_path_candidates(str(source["file"])))
         return refs
+
+
+@contextmanager
+def _codex_lock(folder: Path):
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / ".scan.lock").open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _codex_lines(path: Path, size: int):
+    """Read a fixed prefix of a live rollout. Reject truncated compressed frames."""
+    with path.open("rb") as source:
+        if path.suffix != ".zst":
+            while source.tell() < size:
+                line = source.readline(size - source.tell())
+                if not line:
+                    raise ValueError("rollout was truncated during scan")
+                yield line
+            return
+        try:
+            import zstandard
+        except ImportError as exc:
+            raise RuntimeError("compressed Codex archives require Python zstandard") from exc
+        frame = None
+        pending = bytearray()
+        while source.tell() < size:
+            data = source.read(min(16384, size - source.tell()))
+            if not data:
+                raise ValueError("compressed rollout changed during scan")
+            while data:
+                if frame is None:
+                    frame = zstandard.ZstdDecompressor().decompressobj()
+                pending.extend(frame.decompress(data))
+                start = 0
+                while (stop := pending.find(b"\n", start)) >= 0:
+                    yield bytes(pending[start:stop + 1])
+                    start = stop + 1
+                del pending[:start]
+                data = frame.unused_data
+                if frame.eof:
+                    frame = None
+        if not size or frame is not None:
+            raise ValueError("incomplete Zstandard rollout")
+        if pending:
+            yield bytes(pending)
+
+
+def _codex_event_key(event: dict[str, Any]) -> str:
+    # Preserve sub-second time and repeated events within one branch. The raw
+    # payload digest is computed before trimming large tool outputs.
+    fields = (event["instant"], event["kind"], event.get("role"), event.get("call_id"),
+              event.get("name"), event["body_hash"])
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
+
+def _codex_merge(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Multiset union of overlapping files, retaining each event's provenance."""
+    parts = sorted(parts, key=lambda group: group["meta"]["source_file"])
+    merged = dict(parts[0], meta=dict(parts[0]["meta"]), events=[])
+    selected = {}
+    for part in parts:
+        seen = Counter()
+        for event in part["events"]:
+            key = _codex_event_key(event)
+            seen[key] += 1
+            selected.setdefault((key, seen[key]), event)
+    merged["events"] = sorted(selected.values(), key=lambda e: (e["instant"], e["source_file"], e["line"]))
+    paths = sorted({e["source_file"] for e in merged["events"]})
+    merged["meta"]["source_file"] = paths[0]
+    if len(paths) > 1:
+        merged["meta"]["source_files"] = paths
+    return merged
+
+
+def _prior_messages(summary: str) -> Counter:
+    # Legacy transcripts did not carry hashes or a branch identifier.
+    pattern = r"^### ([0-9TZ:+-]+ (?:User|Assistant))\n\n(.*?)\n\n_Source line: \d+_$"
+    return Counter(re.findall(pattern, summary, flags=re.S | re.M))
+
+
+def _codex_receipt(group: dict[str, Any], summary: str) -> dict[str, Any]:
+    """Prove each expected message appears in order, including repeated text."""
+    offset = 0
+    messages = []
+    for event in group["events"]:
+        if event["kind"] != "message":
+            continue
+        body = truncate_text(event["text"], 6000)
+        title = "### " + event["time"] + " " + event["role"].capitalize()
+        block = title + "\n\n" + body + "\n\n_Source line: " + str(event["line"]) + "_"
+        start = summary.find(block, offset)
+        if start < 0:
+            raise ValueError("incomplete Codex transcript")
+        offset = start + len(block)
+        messages.append(_codex_event_key(event))
+    return {"messages": messages, "events": len(group["events"])}
+
+
+def _codex_signature(path: Path) -> list[int]:
+    stat = path.stat()
+    return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino]
+
+
+def _file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 class MemorySync:
@@ -6018,8 +6131,9 @@ class MemorySync:
         for root in roots:
             if not root.exists():
                 continue
-            for path in root.rglob("rollout-*.jsonl"):
-                files[str(path.resolve()).lower()] = path
+            for path in root.rglob("rollout-*.jsonl*"):
+                if path.is_file() and path.name.endswith((".jsonl", ".jsonl.zst")):
+                    files[os.path.normcase(str(path.resolve()))] = path
         return sorted(files.values())
 
     def claude_project_files(self) -> list[Path]:
@@ -6113,94 +6227,101 @@ class MemorySync:
                 events.append(event)
         return events
 
-    def read_codex_rollout(self, path: Path, target_date: str | None, all_dates: bool) -> dict[tuple[str, str], dict[str, Any]]:
-        session_id = path.stem.replace("rollout-", "")
+    def read_codex_rollout(self, path: Path, target_date: str | None, all_dates: bool, *, size: int | None = None) -> dict[tuple[str, str], dict[str, Any]]:
+        session_id = path.name.removesuffix(".zst").removesuffix(".jsonl").removeprefix("rollout-")
         meta: dict[str, Any] = {"source_file": path.as_posix()}
         groups: dict[tuple[str, str], dict[str, Any]] = {}
 
         def ensure_group(day: str) -> dict[str, Any]:
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", session_id):
+                raise ValueError("unsafe Codex session id")
             key = (day, session_id)
             if key not in groups:
                 groups[key] = {"date": day, "session_id": session_id, "meta": dict(meta), "events": []}
             groups[key]["meta"].update({k: v for k, v in meta.items() if v})
             return groups[key]
 
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for line_no, line in enumerate(handle, start=1):
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
+        limit = path.stat().st_size if size is None else size
+        for line_no, line in enumerate(_codex_lines(path, limit), start=1):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except (UnicodeError, json.JSONDecodeError):
+                raise ValueError(f"invalid Codex rollout at line {line_no}") from None
+            timestamp = parse_jsonl_time(str(obj.get("timestamp", "")))
+            day = timestamp.date().isoformat() if timestamp else ""
+            payload = obj.get("payload")
+            if obj.get("type") == "session_meta" and isinstance(payload, dict):
+                session_id = str(payload.get("id") or session_id)
+                meta.update(
+                    {
+                        "session_id": session_id,
+                        "created_at": payload.get("timestamp"),
+                        "cwd": payload.get("cwd"),
+                        "originator": payload.get("originator"),
+                        "cli_version": payload.get("cli_version"),
+                        "source": payload.get("source"),
+                        "model": payload.get("model"),
+                        "model_provider": payload.get("model_provider"),
+                        "source_file": path.as_posix(),
+                    }
+                )
+                continue
+            if not isinstance(payload, dict) or not timestamp:
+                continue
+            if not all_dates and day != target_date:
+                continue
+            if all_dates and not day:
+                continue
+            if obj.get("type") != "response_item":
+                continue
+            group = ensure_group(day)
+            event = {
+                "time": timestamp.replace(microsecond=0).isoformat(),
+                "line": line_no,
+                "instant": timestamp.timestamp(),
+                "source_file": path.as_posix(),
+            }
+            item_type = payload.get("type")
+            if item_type == "message":
+                role = str(payload.get("role") or "")
+                if role not in {"user", "assistant"}:
                     continue
-                timestamp = parse_jsonl_time(str(obj.get("timestamp", "")))
-                day = timestamp.date().isoformat() if timestamp else ""
-                payload = obj.get("payload")
-                if obj.get("type") == "session_meta" and isinstance(payload, dict):
-                    session_id = str(payload.get("id") or session_id)
-                    meta.update(
-                        {
-                            "session_id": session_id,
-                            "created_at": payload.get("timestamp"),
-                            "cwd": payload.get("cwd"),
-                            "originator": payload.get("originator"),
-                            "cli_version": payload.get("cli_version"),
-                            "source": payload.get("source"),
-                            "model": payload.get("model"),
-                            "model_provider": payload.get("model_provider"),
-                            "source_file": path.as_posix(),
-                        }
-                    )
+                text = self.codex_text_from_content(payload.get("content"))
+                if not text:
                     continue
-                if not isinstance(payload, dict) or not timestamp:
+                event.update({"kind": "message", "role": role, "text": text})
+                event["body_hash"] = hashlib.sha256(text.encode()).hexdigest()
+                event["text"] = truncate_text(text, 12000)
+                group["events"].append(event)
+            elif item_type == "function_call":
+                name = str(payload.get("name") or "tool")
+                arguments = self.codex_tool_arguments(payload.get("arguments"))
+                event.update(
+                    {
+                        "kind": "tool_call",
+                        "name": name,
+                        "call_id": payload.get("call_id"),
+                        "summary": self.codex_tool_summary(name, arguments),
+                        "rendered_arguments": truncate_text(json.dumps(arguments, ensure_ascii=False, indent=2), 4000),
+                        "body_hash": hashlib.sha256(json.dumps(arguments, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
+                    }
+                )
+                group["events"].append(event)
+            elif item_type == "function_call_output":
+                output = str(payload.get("output") or "")
+                if not output.strip():
                     continue
-                if not all_dates and day != target_date:
-                    continue
-                if all_dates and not day:
-                    continue
-
-                group = ensure_group(day)
-                event = {
-                    "time": timestamp.replace(microsecond=0).isoformat(),
-                    "line": line_no,
-                    "source_file": path.as_posix(),
-                }
-
-                if obj.get("type") != "response_item":
-                    continue
-                item_type = payload.get("type")
-                if item_type == "message":
-                    role = str(payload.get("role") or "")
-                    if role not in {"user", "assistant"}:
-                        continue
-                    text = self.codex_text_from_content(payload.get("content"))
-                    if not text:
-                        continue
-                    event.update({"kind": "message", "role": role, "text": text})
-                    group["events"].append(event)
-                elif item_type == "function_call":
-                    name = str(payload.get("name") or "tool")
-                    arguments = self.codex_tool_arguments(payload.get("arguments"))
-                    event.update(
-                        {
-                            "kind": "tool_call",
-                            "name": name,
-                            "call_id": payload.get("call_id"),
-                            "summary": self.codex_tool_summary(name, arguments),
-                            "arguments": arguments,
-                        }
-                    )
-                    group["events"].append(event)
-                elif item_type == "function_call_output":
-                    output = str(payload.get("output") or "")
-                    if not output.strip():
-                        continue
-                    event.update(
-                        {
-                            "kind": "tool_output",
-                            "call_id": payload.get("call_id"),
-                            "output": output,
-                        }
-                    )
-                    group["events"].append(event)
+                event.update(
+                    {
+                        "kind": "tool_output",
+                        "call_id": payload.get("call_id"),
+                        "output": truncate_text(output, 4000),
+                        "body_hash": hashlib.sha256(output.encode()).hexdigest(),
+                    }
+                )
+                group["events"].append(event)
         return {key: value for key, value in groups.items() if value.get("events")}
 
     def read_claude_project(self, path: Path, target_date: str | None, all_dates: bool) -> dict[tuple[str, str], dict[str, Any]]:
@@ -6798,6 +6919,7 @@ class MemorySync:
             f"- Date: {conversation.get('date')}",
             f"- Session: `{conversation.get('session_id')}`",
             f"- Project: `{meta.get('cwd', '')}`",
+            *[f"- Branch file {i}: {name}" for i, name in enumerate(meta.get("source_files", []), 1)],
             f"- Source: `{meta.get('source_file', '')}`",
             f"- Originator: {meta.get('originator') or ''}",
             f"- Model: {meta.get('model') or ''}",
@@ -6810,6 +6932,9 @@ class MemorySync:
         for event in events:
             time = str(event.get("time", ""))
             line_no = event.get("line")
+            if meta.get("source_files"):
+                number = meta["source_files"].index(event["source_file"]) + 1
+                lines.append(f"_Branch file: {number}_")
             if event.get("kind") == "message":
                 role = "User" if event.get("role") == "user" else "Assistant"
                 lines.extend(
@@ -6831,7 +6956,7 @@ class MemorySync:
                         f"<summary>{time} Tool call: {summary}</summary>",
                         "",
                         "````json",
-                        truncate_text(json.dumps(arguments, ensure_ascii=False, indent=2), 4000),
+                        event.get("rendered_arguments") or truncate_text(json.dumps(arguments, ensure_ascii=False, indent=2), 4000),
                         "````",
                         "",
                         f"_Source line: {line_no}_",
@@ -6873,6 +6998,7 @@ class MemorySync:
             f"- Date: {conversation.get('date')}",
             f"- Session: `{conversation.get('session_id')}`",
             f"- Project: `{meta.get('cwd', '')}`",
+            *[f"- Branch file {i}: {name}" for i, name in enumerate(meta.get("source_files", []), 1)],
             f"- Source: `{meta.get('source_file', '')}`",
             f"- Messages: {message_count}",
             f"- Tool calls: {tool_count}",
@@ -6885,6 +7011,9 @@ class MemorySync:
             time = str(event.get("time", ""))
             line_no = event.get("line")
             if event.get("kind") == "message":
+                if meta.get("source_files"):
+                    number = meta["source_files"].index(event["source_file"]) + 1
+                    lines.append(f"_Branch file: {number}_")
                 role = "User" if event.get("role") == "user" else "Assistant"
                 lines.extend(
                     [
@@ -6920,12 +7049,16 @@ class MemorySync:
             day_dir = base / day
             day_dir.mkdir(parents=True, exist_ok=True)
             path = day_dir / f"{session_id}.md"
-            self.write_text_atomic(path, self.agent_conversation_markdown(agent, conversation))
+            archive = self.agent_conversation_markdown(agent, conversation)
+            if agent != "codex" or not path.exists() or path.read_bytes() != archive.replace("\n", os.linesep).encode():
+                self.write_text_atomic(path, archive)
             rel = self.vault_rel(path)
             summary_dir = self.device_source_dir(agent, "conversation-summaries") / day
             summary_dir.mkdir(parents=True, exist_ok=True)
             summary_path = summary_dir / f"{session_id}.md"
-            self.write_text_atomic(summary_path, self.agent_conversation_summary_markdown(agent, conversation))
+            summary = self.agent_conversation_summary_markdown(agent, conversation)
+            if agent != "codex" or not summary_path.exists() or summary_path.read_bytes() != summary.replace("\n", os.linesep).encode():
+                self.write_text_atomic(summary_path, summary)
             summary_rel = self.vault_rel(summary_path)
             record = {
                 "agent": agent,
@@ -6945,8 +7078,14 @@ class MemorySync:
         for record in written:
             by_day.setdefault(str(record["date"]), []).append(record)
         for day, records in by_day.items():
+            day_index = state_base / day / "index.json"
+            if agent == "codex" and day_index.exists():
+                kept = json.loads(day_index.read_text(encoding="utf-8"))["conversations"]
+                entries = {item["path"]: item for item in kept}
+                entries.update({item["path"]: item for item in records})
+                records = [entries[key] for key in sorted(entries)]
             self.write_json_atomic(
-                state_base / day / "index.json",
+                day_index,
                 {
                     "_meta": {
                         "schema": "memory-sync-conversation-day-index",
@@ -6962,6 +7101,8 @@ class MemorySync:
             try:
                 payload = json.loads(index_path.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
+                if agent == "codex":
+                    raise
                 continue
             records = payload.get("conversations", [])
             if isinstance(records, list):
@@ -6984,16 +7125,117 @@ class MemorySync:
     def cmd_conversations_scan_codex(self, target_date: str | None = None, all_dates: bool = False) -> int:
         if not all_dates and not target_date:
             target_date = datetime.now().date().isoformat()
+        with _codex_lock(self.agent_state_dir("codex") / "conversations"):
+            return self._scan_codex(target_date, all_dates)
+
+    def _scan_codex(self, target_date: str | None, all_dates: bool) -> int:
         files = self.codex_rollout_files()
         if not files:
-            self.log(f"ERROR Codex rollout files not found under: {self.codex_home() / 'sessions'}")
-            return 1
+            raise ValueError("no Codex rollouts found")
+        state = self.agent_state_dir("codex") / "conversations"
+        cache = state / ("scan-" + self.device_id() + ".json")
+        old = json.loads(cache.read_text(encoding="utf-8")) if cache.is_file() else {}
+        identity = [3, self.codex_home().resolve().as_posix(), str(time.tzname)]
+        previous = old.get("files", {}) if old.get("identity") == identity else {}
+        receipts = dict(old.get("receipts", {}))
+        if old and old.get("identity", [])[1:] != identity[1:]:
+            raise ValueError("Codex home or timezone changed; verify the existing archive first")
+        for key in receipts:
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}/[a-zA-Z0-9_-]+", key):
+                raise ValueError("invalid Codex receipt path")
+        summaries = self.device_source_dir("codex", "conversation-summaries")
+        archives = self.device_source_dir("codex", "conversations")
+        current = {p.as_posix(): {"signature": _codex_signature(p)} for p in files}
+        # Re-read every contributor to a changed group, never just the latest
+        # branch. Unchanged files keep only metadata and digests in the cache.
+        changed = {
+            name for name, data in current.items()
+            if not all_dates or previous.get(name, {}).get("signature") != data["signature"]
+        }
+        affected = set()
+        for name, item in previous.items():
+            if name not in current or name in changed:
+                affected.update(item["keys"])
+        if all_dates:
+            for key, proof in receipts.items():
+                if not (state / key.split("/")[0] / "index.json").is_file():
+                    affected.add(key)
+                for base, field in ((summaries, "summary_sha256"), (archives, "archive_sha256")):
+                    path = base / (key + ".md")
+                    if not path.is_file() or _file_digest(path) != proof[field]:
+                        affected.add(key)
+        parts = {}
+        parsed = 0
 
-        conversations: dict[tuple[str, str], dict[str, Any]] = {}
-        for path in files:
-            for key, value in self.read_codex_rollout(path, target_date, all_dates).items():
-                conversations[key] = value
-        return self.write_conversation_archive("codex", conversations, len(files))
+        def scan(name: str, refresh: bool) -> None:
+            nonlocal parsed
+            parsed += 1
+            path = Path(name)
+            signature = current[name]["signature"]
+            groups = self.read_codex_rollout(path, target_date, all_dates, size=signature[0])
+            after = _codex_signature(path)
+            if after != signature and (path.suffix == ".zst" or after[0] <= signature[0] or after[3] != signature[3]):
+                raise RuntimeError("Codex rollout changed during scan, retry")
+            keys = []
+            for (day, session), value in groups.items():
+                key = day + "/" + session
+                keys.append(key)
+                if refresh:
+                    affected.add(key)
+                if key in affected:
+                    parts.setdefault(key, []).append(value)
+            current[name]["keys"] = sorted(keys)
+
+        for name in sorted(changed):
+            scan(name, True)
+        for name in sorted(current.keys() - changed):
+            keys = previous[name]["keys"]
+            if affected.intersection(keys):
+                scan(name, False)
+            else:
+                current[name]["keys"] = keys
+        for key in (affected - parts.keys()) & receipts.keys():
+            proof = receipts[key]
+            if any(not (base / (key + ".md")).is_file()
+                   or _file_digest(base / (key + ".md")) != proof[field]
+                   for base, field in ((summaries, "summary_sha256"), (archives, "archive_sha256"))):
+                raise ValueError("Codex original and verified archive unavailable")
+        conversations = {}
+        for key, groups in sorted(parts.items()):
+            group = _codex_merge(groups)
+            summary = self.agent_conversation_summary_markdown("codex", group)
+            proof = _codex_receipt(group, summary)
+            archive = self.agent_conversation_markdown("codex", group)
+            for text, field in ((summary, "summary_sha256"), (archive, "archive_sha256")):
+                proof[field] = hashlib.sha256(text.replace("\n", os.linesep).encode()).hexdigest()
+            prior = summaries / (key + ".md")
+            if prior.is_file() and key not in receipts:
+                unew = summary.replace("\n", os.linesep).replace("\r\n", "\n").replace("\r", "\n")
+                if _prior_messages(prior.read_text(encoding="utf-8")) - _prior_messages(unew):
+                    raise ValueError("refusing to overwrite a more complete legacy Codex transcript")
+            if Counter(receipts.get(key, {}).get("messages", [])) - Counter(proof["messages"]):
+                raise ValueError("Codex input lost previously archived messages; retained previous archive")
+            receipts[key] = proof
+            conversations[(group["date"], group["session_id"])] = group
+        if conversations or not (state / "index.json").exists():
+            self.write_conversation_archive("codex", conversations, len(files))
+        for key in parts:
+            if (_file_digest(summaries / (key + ".md")) != receipts[key]["summary_sha256"]
+                    or _file_digest(archives / (key + ".md")) != receipts[key]["archive_sha256"]):
+                raise ValueError("Codex transcript verification failed after write")
+        if all_dates:
+            manifest = json.loads((state / "index.json").read_text(encoding="utf-8"))
+            indexed = {record["summary_path"] for record in manifest["conversations"]}
+            if any(self.vault_rel(summaries / (key + ".md")) not in indexed for key in receipts):
+                raise ValueError("incomplete Codex archive index")
+            if any(k not in receipts for item in current.values() for k in item["keys"]):
+                raise ValueError("missing Codex archive receipt")
+            self.write_json_atomic(cache, {
+                "identity": identity, "files": current, "receipts": receipts,
+                "scanned_at": now_iso(), "parsed_files": parsed,
+            })
+        self.log(f"Codex archive verified: files={len(files)}, parsed={parsed}, groups={len(parts)}")
+        return 0
 
     def cmd_conversations_scan_claude(self, target_date: str | None = None, all_dates: bool = False) -> int:
         if not all_dates and not target_date:
